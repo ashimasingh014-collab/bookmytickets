@@ -177,4 +177,8 @@ Payment integration, production ticket issuance, organizer features, and deploym
 
 ---
 
+<<<<<<< HEAD
 *BookMyTickets — Making event booking simpler, smarter, and more convenient.*
+=======
+*BookMyTickets — Making event booking simpler, smarter, and more convenient.*
+>>>>>>> aab0014 (Update project README)
