@@ -1,0 +1,107 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider = "prisma-client"
+  output   = "../app/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ATTENDEE
+  ADMIN
+}
+
+enum ReservationStatus {
+  PENDING
+  CONFIRMED
+  EXPIRED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  REFUNDED
+}
+
+enum TicketStatus {
+  VALID
+  USED
+  CANCELLED
+}
+
+model User {
+  id           String        @id @default(cuid())
+  name         String?
+  email        String        @unique
+  passwordHash String
+  role         Role          @default(ATTENDEE)
+  reservations Reservation[]
+  createdAt    DateTime      @default(now())
+}
+
+model Event {
+  id           String        @id @default(cuid())
+  title        String
+  description  String?
+  venue        String?
+  startsAt     DateTime?
+  pricePaise   Int           @default(19900)
+  capacity     Int           @default(100)
+  bookedCount  Int           @default(0)
+  reservedCount Int          @default(0)
+  isActive     Boolean       @default(true)
+  reservations Reservation[]
+  createdAt    DateTime      @default(now())
+}
+
+model Reservation {
+  id          String            @id @default(cuid())
+  userId      String
+  eventId     String
+  quantity    Int               @default(1)
+  status      ReservationStatus @default(PENDING)
+  expiresAt   DateTime
+  user        User              @relation(fields: [userId], references: [id])
+  event       Event             @relation(fields: [eventId], references: [id])
+  payment     Payment?
+  tickets     Ticket[]
+  createdAt   DateTime          @default(now())
+
+  @@index([eventId, status, expiresAt])
+  @@index([userId])
+}
+
+model Payment {
+  id                String        @id @default(cuid())
+  reservationId     String        @unique
+  amountPaise       Int
+  status            PaymentStatus @default(PENDING)
+  razorpayOrderId   String?       @unique
+  razorpayPaymentId String?       @unique
+  reservation       Reservation   @relation(fields: [reservationId], references: [id])
+  createdAt         DateTime      @default(now())
+}
+
+model Ticket {
+  id            String       @id @default(cuid())
+  reservationId String
+  ticketNumber  Int
+  qrCode        String       @unique
+  status        TicketStatus @default(VALID)
+  checkedInAt   DateTime?
+  reservation   Reservation  @relation(fields: [reservationId], references: [id])
+  createdAt     DateTime     @default(now())
+
+  @@unique([reservationId, ticketNumber])
+}
+
