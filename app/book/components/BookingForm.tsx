@@ -2,6 +2,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 
 type EventData = {
   id: string;
@@ -13,16 +14,82 @@ type EventData = {
   reservedCount: number;
 };
 
-export default function BookingPage() {
+type RazorpayPaymentResponse = {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+};
+
+type RazorpayFailureResponse = {
+  error: {
+    code: string;
+    description: string;
+    metadata: {
+      payment_id?: string;
+      order_id?: string;
+    };
+  };
+};
+
+type RazorpayOptions = {
+  key: string;
+  amount: number;
+  currency: string;
+  name: string;
+  description: string;
+  order_id: string;
+  handler: (response: RazorpayPaymentResponse) => Promise<void>;
+  modal: {
+    ondismiss: () => void;
+  };
+  theme: {
+    color: string;
+  };
+};
+
+declare global {
+  interface Window {
+    Razorpay?: new (options: RazorpayOptions) => {
+      open: () => void;
+      on: (
+        event: "payment.failed",
+        handler: (response: RazorpayFailureResponse) => void
+      ) => void;
+    };
+  }
+}
+
+function loadRazorpayScript(): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (window.Razorpay) {
+      resolve(true);
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.onload = () => resolve(true);
+    script.onerror = () => resolve(false);
+
+    document.body.appendChild(script);
+  });
+}
+
+export default function BookingForm() {
+  const router = useRouter();
+
   const [event, setEvent] = useState<EventData | null>(null);
   const [quantity, setQuantity] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
+  const [reservationId, setReservationId] = useState<string | null>(null);
   const [timeLeft, setTimeLeft] = useState(0);
   const [reserving, setReserving] = useState(false);
+  const [paying, setPaying] = useState(false);
 
+  // Load event details.
   useEffect(() => {
     async function getEvent() {
       try {
@@ -51,7 +118,7 @@ export default function BookingPage() {
     getEvent();
   }, []);
 
-  // Countdown timer
+  // Five-minute countdown.
   useEffect(() => {
     if (!expiresAt) return;
 
@@ -73,6 +140,7 @@ export default function BookingPage() {
     return () => clearInterval(timer);
   }, [expiresAt]);
 
+  // Create a reservation.
   async function handleReservation() {
     if (!event || expiresAt) return;
 
@@ -98,13 +166,14 @@ export default function BookingPage() {
         throw new Error(data.error || "Reservation failed.");
       }
 
+      setReservationId(data.reservationId);
       setExpiresAt(data.expiresAt);
 
       setMessage(
         `Success! Your ${data.quantity} ticket(s) are reserved for 5 minutes.`
       );
 
-      // Refresh available seats
+      // Refresh available seats.
       const updatedResponse = await fetch("/api/events");
 
       if (updatedResponse.ok) {
@@ -121,6 +190,179 @@ export default function BookingPage() {
       );
     } finally {
       setReserving(false);
+    }
+  }
+
+  // Create Razorpay order and open Checkout.
+  async function handlePayment() {
+    if (!reservationId || timeLeft <= 0 || paying) return;
+
+    setPaying(true);
+    setError("");
+    setMessage("");
+
+    try {
+      const scriptLoaded = await loadRazorpayScript();
+
+      if (!scriptLoaded || !window.Razorpay) {
+        throw new Error("Could not load Razorpay Checkout.");
+      }
+
+      const orderResponse = await fetch(
+        "/api/payments/create-order",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            reservationId,
+          }),
+        }
+      );
+
+      const orderData = await orderResponse.json();
+
+      if (!orderResponse.ok) {
+        throw new Error(
+          orderData.error || "Could not create payment order."
+        );
+      }
+
+      const options: RazorpayOptions = {
+        key: orderData.keyId,
+        amount: orderData.amount,
+        currency: orderData.currency,
+        name: "BookMyTickets",
+        description: `Tickets for ${event?.title}`,
+        order_id: orderData.orderId,
+
+        // Successful payment handler.
+        handler: async (paymentResponse) => {
+          try {
+            setMessage("Payment received. Verifying your payment...");
+
+            const verifyResponse = await fetch(
+              "/api/payments/verify",
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                  reservationId,
+                  razorpay_order_id:
+                    paymentResponse.razorpay_order_id,
+                  razorpay_payment_id:
+                    paymentResponse.razorpay_payment_id,
+                  razorpay_signature:
+                    paymentResponse.razorpay_signature,
+                }),
+              }
+            );
+
+            const verifyData = await verifyResponse.json();
+
+            if (!verifyResponse.ok) {
+              throw new Error(
+                verifyData.error || "Payment verification failed."
+              );
+            }
+
+            setMessage(
+              "Payment successful! Your tickets have been confirmed."
+            );
+
+            router.push("/my-bookings");
+          } catch (err) {
+            setError(
+              err instanceof Error
+                ? err.message
+                : "Could not verify payment."
+            );
+
+            setMessage("");
+          } finally {
+            setPaying(false);
+          }
+        },
+
+        modal: {
+          ondismiss: () => {
+            setPaying(false);
+          },
+        },
+
+        theme: {
+          color: "#9333ea",
+        },
+      };
+
+      const checkout = new window.Razorpay(options);
+
+      // Failed payment handler.
+      checkout.on("payment.failed", async (response) => {
+        try {
+          const paymentId = response.error.metadata.payment_id;
+          const orderId = response.error.metadata.order_id;
+
+          if (!paymentId || !orderId) {
+            throw new Error(
+              "Could not identify the failed payment."
+            );
+          }
+
+          const failureResponse = await fetch(
+            "/api/payments/failure",
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                reservationId,
+                razorpay_order_id: orderId,
+                razorpay_payment_id: paymentId,
+              }),
+            }
+          );
+
+          const failureData = await failureResponse.json();
+
+          if (!failureResponse.ok) {
+            throw new Error(
+              failureData.error ||
+                "Could not update payment status."
+            );
+          }
+
+          setError(
+            "Payment failed. You can try again while your reservation is valid."
+          );
+
+          setMessage("");
+        } catch (err) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Could not record payment failure."
+          );
+
+          setMessage("");
+        } finally {
+          setPaying(false);
+        }
+      });
+
+      checkout.open();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Could not start payment."
+      );
+
+      setPaying(false);
     }
   }
 
@@ -178,7 +420,8 @@ export default function BookingPage() {
 
           <div className="space-y-3 text-gray-300 mb-8">
             <p>
-              Ticket Price: ₹{(event.pricePaise / 100).toFixed(0)}
+              Ticket Price: ₹
+              {(event.pricePaise / 100).toFixed(0)}
             </p>
 
             <p>Available Seats: {availableSeats}</p>
@@ -192,7 +435,9 @@ export default function BookingPage() {
             <div className="flex items-center gap-6">
               <button
                 onClick={() =>
-                  setQuantity((previous) => Math.max(1, previous - 1))
+                  setQuantity((previous) =>
+                    Math.max(1, previous - 1)
+                  )
                 }
                 disabled={quantity <= 1 || reserving || !!expiresAt}
                 className="bg-slate-700 hover:bg-slate-600 disabled:opacity-40 px-5 py-2 rounded-lg text-xl"
@@ -227,25 +472,33 @@ export default function BookingPage() {
               <span>Total Amount</span>
 
               <span className="text-purple-400">
-                ₹{totalPrice.toFixed(0)}
+                ₹{totalPrice.toFixed(2)}
               </span>
             </div>
 
-            <button
-              onClick={handleReservation}
-              disabled={
-                availableSeats < quantity ||
-                reserving ||
-                !!expiresAt
-              }
-              className="w-full bg-purple-600 hover:bg-purple-700 disabled:opacity-50 py-3 rounded-lg font-semibold"
-            >
-              {reserving
-                ? "Reserving..."
-                : expiresAt
-                  ? "Reservation Created"
-                  : "Continue"}
-            </button>
+            {!expiresAt && (
+              <button
+                onClick={handleReservation}
+                disabled={
+                  availableSeats < quantity ||
+                  availableSeats <= 0 ||
+                  reserving
+                }
+                className="w-full bg-purple-600 hover:bg-purple-700 disabled:opacity-50 py-3 rounded-lg font-semibold"
+              >
+                {reserving ? "Reserving..." : "Reserve Tickets"}
+              </button>
+            )}
+
+            {expiresAt && (
+              <button
+                onClick={handlePayment}
+                disabled={timeLeft <= 0 || paying}
+                className="w-full bg-green-600 hover:bg-green-700 disabled:opacity-50 py-3 rounded-lg font-semibold"
+              >
+                {paying ? "Processing..." : "Pay Now"}
+              </button>
+            )}
 
             {error && (
               <p className="text-red-400 text-center mt-4">
@@ -272,7 +525,7 @@ export default function BookingPage() {
 
                 {timeLeft === 0 ? (
                   <p className="text-red-400 mt-3">
-                    Your reservation has expired.
+                    Your reservation has expired. Please return to booking and reserve again.
                   </p>
                 ) : (
                   <p className="text-gray-400 text-sm mt-3">
@@ -284,7 +537,7 @@ export default function BookingPage() {
 
             {!expiresAt && (
               <p className="text-gray-500 text-sm text-center mt-4">
-                Tickets are held for 5 minutes after successful reservation.
+                Tickets are held for 5 minutes after reservation.
               </p>
             )}
           </div>
