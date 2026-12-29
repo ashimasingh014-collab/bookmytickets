@@ -1,9 +1,11 @@
 
-import { NextResponse } from "next/server";
+import { NextResponse, connection } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/auth";
 
 export async function POST(request: Request) {
+  await connection();
+
   try {
     // 1. Check authentication
     const session = await auth();
@@ -15,7 +17,7 @@ export async function POST(request: Request) {
       );
     }
 
-    // 2. Find the actual user in the database
+    // 2. Find actual database user
     const dbUser = await prisma.user.findUnique({
       where: {
         email: session.user.email,
@@ -32,7 +34,7 @@ export async function POST(request: Request) {
       );
     }
 
-    // 3. Read and validate reservation details
+    // 3. Validate reservation details
     const body = await request.json();
 
     const eventId = body.eventId;
@@ -50,8 +52,8 @@ export async function POST(request: Request) {
       );
     }
 
-    // 4. Create reservation inside a transaction
-    const reservation = await prisma.$transaction(async (tx) => {
+    // 4. Create reservation inside transaction
+    const result = await prisma.$transaction(async (tx) => {
       const event = await tx.event.findUnique({
         where: { id: eventId },
       });
@@ -118,8 +120,7 @@ export async function POST(request: Request) {
         throw new Error("NOT_ENOUGH_SEATS");
       }
 
-      // Create reservation using the actual database user ID
-      return tx.reservation.create({
+      const reservation = await tx.reservation.create({
         data: {
           userId: dbUser.id,
           eventId,
@@ -128,15 +129,21 @@ export async function POST(request: Request) {
           expiresAt: new Date(Date.now() + 5 * 60 * 1000),
         },
       });
+
+      return {
+        reservation,
+        pricePaise: event.pricePaise,
+      };
     });
 
-    // 5. Return reservation details
+    // 5. Return reservation details with actual event price
     return NextResponse.json({
       message: "Tickets reserved successfully!",
-      reservationId: reservation.id,
-      quantity: reservation.quantity,
-      expiresAt: reservation.expiresAt,
-      totalAmountPaise: reservation.quantity * 19900,
+      reservationId: result.reservation.id,
+      quantity: result.reservation.quantity,
+      expiresAt: result.reservation.expiresAt,
+      totalAmountPaise:
+        result.reservation.quantity * result.pricePaise,
     });
 
   } catch (error) {

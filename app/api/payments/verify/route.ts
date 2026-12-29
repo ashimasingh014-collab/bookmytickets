@@ -1,6 +1,10 @@
 
 import { NextResponse, connection } from "next/server";
-import { createHmac, timingSafeEqual, randomBytes } from "crypto";
+import {
+  createHmac,
+  timingSafeEqual,
+  randomBytes,
+} from "crypto";
 import Razorpay from "razorpay";
 import { prisma } from "@/lib/prisma";
 import { auth } from "@/auth";
@@ -9,6 +13,7 @@ export async function POST(request: Request) {
   await connection();
 
   try {
+    // 1. Authenticate user.
     const session = await auth();
 
     if (!session?.user?.email) {
@@ -18,6 +23,7 @@ export async function POST(request: Request) {
       );
     }
 
+    // 2. Validate payment details.
     const {
       reservationId,
       razorpay_order_id,
@@ -44,6 +50,7 @@ export async function POST(request: Request) {
       throw new Error("Razorpay credentials are missing.");
     }
 
+    // 3. Find reservation belonging to logged-in user.
     const reservation = await prisma.reservation.findFirst({
       where: {
         id: reservationId,
@@ -64,7 +71,7 @@ export async function POST(request: Request) {
       );
     }
 
-    // Make repeated verification requests safe.
+    // 4. Make repeated verification requests safe.
     if (
       reservation.payment.status === "SUCCESS" &&
       reservation.status === "CONFIRMED"
@@ -75,18 +82,24 @@ export async function POST(request: Request) {
       });
     }
 
+    // 5. Check reservation status and expiry.
     if (
       reservation.status !== "PENDING" ||
       reservation.expiresAt <= new Date()
     ) {
       return NextResponse.json(
-        { error: "Reservation has expired or is no longer active." },
+        {
+          error:
+            "Reservation has expired or is no longer active.",
+        },
         { status: 400 }
       );
     }
 
+    // 6. Check Razorpay order ID.
     if (
-      reservation.payment.razorpayOrderId !== razorpay_order_id
+      reservation.payment.razorpayOrderId !==
+      razorpay_order_id
     ) {
       return NextResponse.json(
         { error: "Payment order does not match." },
@@ -94,13 +107,25 @@ export async function POST(request: Request) {
       );
     }
 
-    // Verify Razorpay's payment signature.
-    const expectedSignature = createHmac("sha256", keySecret)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+    // 7. Verify Razorpay payment signature.
+    const expectedSignature = createHmac(
+      "sha256",
+      keySecret
+    )
+      .update(
+        `${razorpay_order_id}|${razorpay_payment_id}`
+      )
       .digest("hex");
 
-    const received = Buffer.from(razorpay_signature, "hex");
-    const expected = Buffer.from(expectedSignature, "hex");
+    const received = Buffer.from(
+      razorpay_signature,
+      "hex"
+    );
+
+    const expected = Buffer.from(
+      expectedSignature,
+      "hex"
+    );
 
     if (
       received.length !== expected.length ||
@@ -112,7 +137,7 @@ export async function POST(request: Request) {
       );
     }
 
-    // Confirm the payment with Razorpay's server.
+    // 8. Fetch actual payment from Razorpay.
     const razorpay = new Razorpay({
       key_id: keyId,
       key_secret: keySecret,
@@ -122,28 +147,37 @@ export async function POST(request: Request) {
       razorpay_payment_id
     );
 
+    // 9. Calculate expected event-specific amount.
     const expectedAmount =
-      reservation.event.pricePaise * reservation.quantity;
+      reservation.event.pricePaise *
+      reservation.quantity;
 
+    // Compare Razorpay amount, saved database amount,
+    // and the current reservation amount.
     if (
       payment.order_id !== razorpay_order_id ||
+      payment.amount !== reservation.payment.amountPaise ||
       payment.amount !== expectedAmount ||
       payment.currency !== "INR" ||
       payment.status !== "captured"
     ) {
       return NextResponse.json(
-        { error: "Payment has not been successfully captured." },
+        {
+          error:
+            "Payment amount or details do not match the reservation.",
+        },
         { status: 400 }
       );
     }
 
-    // Confirm reservation, payment and tickets atomically.
+    // 10. Confirm payment, reservation and tickets atomically.
     await prisma.$transaction(async (tx) => {
       const paymentUpdated = await tx.payment.updateMany({
         where: {
           reservationId: reservation.id,
           status: "PENDING",
           razorpayOrderId: razorpay_order_id,
+          amountPaise: expectedAmount,
         },
         data: {
           status: "SUCCESS",
@@ -152,24 +186,29 @@ export async function POST(request: Request) {
       });
 
       if (paymentUpdated.count !== 1) {
-        throw new Error("Payment has already been processed.");
+        throw new Error(
+          "Payment has already been processed or amount changed."
+        );
       }
 
-      const reservationUpdated = await tx.reservation.updateMany({
-        where: {
-          id: reservation.id,
-          status: "PENDING",
-          expiresAt: {
-            gt: new Date(),
+      const reservationUpdated =
+        await tx.reservation.updateMany({
+          where: {
+            id: reservation.id,
+            status: "PENDING",
+            expiresAt: {
+              gt: new Date(),
+            },
           },
-        },
-        data: {
-          status: "CONFIRMED",
-        },
-      });
+          data: {
+            status: "CONFIRMED",
+          },
+        });
 
       if (reservationUpdated.count !== 1) {
-        throw new Error("Reservation expired during payment.");
+        throw new Error(
+          "Reservation expired during payment."
+        );
       }
 
       await tx.event.update({
@@ -186,7 +225,7 @@ export async function POST(request: Request) {
         },
       });
 
-      // Create one unique ticket for every reserved seat.
+      // Generate one unique QR ticket per reserved seat.
       await tx.ticket.createMany({
         data: Array.from(
           { length: reservation.quantity },
@@ -200,11 +239,15 @@ export async function POST(request: Request) {
     });
 
     return NextResponse.json({
-      message: "Payment verified and tickets generated!",
+      message:
+        "Payment verified and tickets generated!",
       confirmed: true,
     });
   } catch (error) {
-    console.error("Payment verification error:", error);
+    console.error(
+      "Payment verification error:",
+      error
+    );
 
     return NextResponse.json(
       { error: "Could not verify payment." },

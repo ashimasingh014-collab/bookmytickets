@@ -3,6 +3,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 
 type EventData = {
   id: string;
@@ -78,47 +79,56 @@ function loadRazorpayScript(): Promise<boolean> {
 export default function BookingForm() {
   const router = useRouter();
 
+  const [events, setEvents] = useState<EventData[]>([]);
   const [event, setEvent] = useState<EventData | null>(null);
+
   const [quantity, setQuantity] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
+
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
   const [reservationId, setReservationId] = useState<string | null>(null);
   const [timeLeft, setTimeLeft] = useState(0);
+
   const [reserving, setReserving] = useState(false);
   const [paying, setPaying] = useState(false);
 
-  // Load event details.
+  // Load active events.
   useEffect(() => {
-    async function getEvent() {
+    async function getEvents() {
       try {
-        const response = await fetch("/api/events");
+        const response = await fetch("/api/events", {
+          cache: "no-store",
+        });
 
         if (!response.ok) {
           throw new Error("Could not load event details.");
         }
 
-        const events: EventData[] = await response.json();
+        const fetchedEvents: EventData[] = await response.json();
 
-        if (events.length === 0) {
+        if (fetchedEvents.length === 0) {
           throw new Error("No active events available.");
         }
 
-        setEvent(events[0]);
+        setEvents(fetchedEvents);
+        setEvent(fetchedEvents[0]);
       } catch (err) {
         setError(
-          err instanceof Error ? err.message : "Something went wrong."
+          err instanceof Error
+            ? err.message
+            : "Something went wrong."
         );
       } finally {
         setLoading(false);
       }
     }
 
-    getEvent();
+    getEvents();
   }, []);
 
-  // Five-minute countdown.
+  // Reservation countdown.
   useEffect(() => {
     if (!expiresAt) return;
 
@@ -140,9 +150,23 @@ export default function BookingForm() {
     return () => clearInterval(timer);
   }, [expiresAt]);
 
-  // Create a reservation.
+  // Event selection.
+  function handleEventChange(eventId: string) {
+    const selectedEvent = events.find(
+      (item) => item.id === eventId
+    );
+
+    if (selectedEvent) {
+      setEvent(selectedEvent);
+      setQuantity(1);
+      setError("");
+      setMessage("");
+    }
+  }
+
+  // Create reservation.
   async function handleReservation() {
-    if (!event || expiresAt) return;
+    if (!event || expiresAt || reserving) return;
 
     setReserving(true);
     setError("");
@@ -173,27 +197,37 @@ export default function BookingForm() {
         `Success! Your ${data.quantity} ticket(s) are reserved for 5 minutes.`
       );
 
-      // Refresh available seats.
-      const updatedResponse = await fetch("/api/events");
+      // Refresh availability.
+      const updatedResponse = await fetch("/api/events", {
+        cache: "no-store",
+      });
 
       if (updatedResponse.ok) {
         const updatedEvents: EventData[] =
           await updatedResponse.json();
 
-        if (updatedEvents.length > 0) {
-          setEvent(updatedEvents[0]);
+        setEvents(updatedEvents);
+
+        const currentEvent = updatedEvents.find(
+          (item) => item.id === event.id
+        );
+
+        if (currentEvent) {
+          setEvent(currentEvent);
         }
       }
     } catch (err) {
       setError(
-        err instanceof Error ? err.message : "Something went wrong."
+        err instanceof Error
+          ? err.message
+          : "Something went wrong."
       );
     } finally {
       setReserving(false);
     }
   }
 
-  // Create Razorpay order and open Checkout.
+  // Payment checkout.
   async function handlePayment() {
     if (!reservationId || timeLeft <= 0 || paying) return;
 
@@ -237,7 +271,6 @@ export default function BookingForm() {
         description: `Tickets for ${event?.title}`,
         order_id: orderData.orderId,
 
-        // Successful payment handler.
         handler: async (paymentResponse) => {
           try {
             setMessage("Payment received. Verifying your payment...");
@@ -300,7 +333,6 @@ export default function BookingForm() {
 
       const checkout = new window.Razorpay(options);
 
-      // Failed payment handler.
       checkout.on("payment.failed", async (response) => {
         try {
           const paymentId = response.error.metadata.payment_id;
@@ -366,18 +398,38 @@ export default function BookingForm() {
     }
   }
 
+  // Restart after expiry.
+  function restartBooking() {
+    setExpiresAt(null);
+    setReservationId(null);
+    setTimeLeft(0);
+    setQuantity(1);
+    setError("");
+    setMessage("");
+  }
+
   if (loading) {
     return (
-      <main className="min-h-screen bg-slate-950 text-white flex items-center justify-center">
-        Loading event details...
+      <main className="flex min-h-screen items-center justify-center bg-[#080817] text-white">
+        <div className="text-center">
+          <div className="mx-auto mb-5 h-12 w-12 animate-spin rounded-full border-4 border-purple-500/20 border-t-purple-500" />
+          <p className="text-gray-400">Preparing your booking experience...</p>
+        </div>
       </main>
     );
   }
 
   if (error && !event) {
     return (
-      <main className="min-h-screen bg-slate-950 text-white flex items-center justify-center">
-        {error}
+      <main className="flex min-h-screen items-center justify-center bg-[#080817] px-6 text-center text-white">
+        <div className="max-w-md rounded-3xl border border-white/10 bg-white/[0.04] p-10">
+          <div className="mb-4 text-5xl">🎪</div>
+          <h2 className="text-2xl font-bold">Oops!</h2>
+          <p className="mt-3 text-gray-400">{error}</p>
+          <Link href="/" className="mt-6 inline-block rounded-xl bg-purple-600 px-6 py-3 font-semibold hover:bg-purple-500">
+            Back to Home
+          </Link>
+        </div>
       </main>
     );
   }
@@ -387,159 +439,324 @@ export default function BookingForm() {
   const availableSeats =
     event.capacity - event.bookedCount - event.reservedCount;
 
+  const maxQuantity = Math.min(10, Math.max(1, availableSeats));
   const totalPrice = (event.pricePaise / 100) * quantity;
 
   const minutes = Math.floor(timeLeft / 60);
   const seconds = timeLeft % 60;
 
   return (
-    <main className="min-h-screen bg-slate-950 text-white">
-      <nav className="px-8 py-6">
-        <h1 className="text-2xl font-bold text-purple-400">
-          BookMyTickets
-        </h1>
+    <main className="min-h-screen overflow-hidden bg-[#080817] text-white">
+      {/* Navigation */}
+      <nav className="border-b border-white/10 bg-[#080817]/90 backdrop-blur-xl">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-5">
+          <Link href="/" className="text-2xl font-black tracking-tight">
+            <span className="text-purple-400">Book</span>MyTickets
+          </Link>
+
+          <Link
+            href="/my-bookings"
+            className="rounded-xl border border-white/10 px-4 py-2 text-sm text-gray-300 transition hover:bg-white/10 hover:text-white"
+          >
+            My Tickets
+          </Link>
+        </div>
       </nav>
 
-      <section className="flex flex-col items-center px-6 py-16">
-        <h2 className="text-4xl font-bold mb-3">
-          Book Your Tickets
-        </h2>
+      {/* Main content */}
+      <section className="relative px-5 pb-24 pt-12 sm:pt-20">
+        <div className="pointer-events-none absolute left-1/2 top-0 -z-0 h-96 w-96 -translate-x-1/2 rounded-full bg-purple-600/15 blur-[120px]" />
 
-        <p className="text-gray-400 mb-10">
-          Select the number of tickets you want.
-        </p>
-
-        <div className="bg-slate-900 border border-slate-700 rounded-2xl p-8 w-full max-w-lg">
-          <h3 className="text-2xl font-semibold mb-3">
-            {event.title}
-          </h3>
-
-          <p className="text-gray-400 mb-6">
-            {event.description}
-          </p>
-
-          <div className="space-y-3 text-gray-300 mb-8">
-            <p>
-              Ticket Price: ₹
-              {(event.pricePaise / 100).toFixed(0)}
-            </p>
-
-            <p>Available Seats: {availableSeats}</p>
-          </div>
-
-          <div className="mb-8">
-            <p className="font-semibold mb-4">
-              Number of Tickets
-            </p>
-
-            <div className="flex items-center gap-6">
-              <button
-                onClick={() =>
-                  setQuantity((previous) =>
-                    Math.max(1, previous - 1)
-                  )
-                }
-                disabled={quantity <= 1 || reserving || !!expiresAt}
-                className="bg-slate-700 hover:bg-slate-600 disabled:opacity-40 px-5 py-2 rounded-lg text-xl"
-              >
-                -
-              </button>
-
-              <span className="text-2xl font-bold">
-                {quantity}
-              </span>
-
-              <button
-                onClick={() =>
-                  setQuantity((previous) =>
-                    Math.min(availableSeats, previous + 1)
-                  )
-                }
-                disabled={
-                  quantity >= availableSeats ||
-                  reserving ||
-                  !!expiresAt
-                }
-                className="bg-purple-600 hover:bg-purple-700 disabled:opacity-40 px-5 py-2 rounded-lg text-xl"
-              >
-                +
-              </button>
-            </div>
-          </div>
-
-          <div className="border-t border-slate-700 pt-6">
-            <div className="flex justify-between text-xl font-bold mb-6">
-              <span>Total Amount</span>
-
-              <span className="text-purple-400">
-                ₹{totalPrice.toFixed(2)}
-              </span>
+        <div className="relative mx-auto max-w-5xl">
+          <div className="mb-10 text-center">
+            <div className="mb-5 inline-flex items-center gap-2 rounded-full border border-purple-400/30 bg-purple-500/10 px-4 py-2 text-xs font-semibold tracking-widest text-purple-300">
+              <span className="h-2 w-2 rounded-full bg-purple-400" />
+              YOUR EXPERIENCE STARTS HERE
             </div>
 
-            {!expiresAt && (
-              <button
-                onClick={handleReservation}
-                disabled={
-                  availableSeats < quantity ||
-                  availableSeats <= 0 ||
-                  reserving
-                }
-                className="w-full bg-purple-600 hover:bg-purple-700 disabled:opacity-50 py-3 rounded-lg font-semibold"
-              >
-                {reserving ? "Reserving..." : "Reserve Tickets"}
-              </button>
-            )}
+            <h1 className="text-4xl font-black tracking-tight sm:text-6xl">
+              Book Your <span className="text-purple-400">Tickets.</span>
+            </h1>
 
-            {expiresAt && (
-              <button
-                onClick={handlePayment}
-                disabled={timeLeft <= 0 || paying}
-                className="w-full bg-green-600 hover:bg-green-700 disabled:opacity-50 py-3 rounded-lg font-semibold"
-              >
-                {paying ? "Processing..." : "Pay Now"}
-              </button>
-            )}
+            <p className="mx-auto mt-4 max-w-xl text-sm leading-7 text-gray-400 sm:text-base">
+              Pick your event, choose your seats, and get ready for an
+              unforgettable experience.
+            </p>
+          </div>
 
-            {error && (
-              <p className="text-red-400 text-center mt-4">
-                {error}
-              </p>
-            )}
+          <div className="grid gap-7 lg:grid-cols-[1.3fr_0.7fr]">
+            {/* Booking card */}
+            <div className="overflow-hidden rounded-3xl border border-white/10 bg-[#111124] shadow-2xl shadow-purple-950/20">
+              <div className="relative flex h-40 items-center justify-center overflow-hidden bg-gradient-to-br from-purple-900 via-indigo-900 to-pink-900 sm:h-48">
+                <div className="absolute inset-0 bg-black/20" />
+                <div className="relative text-7xl">🎟️</div>
+                <span className="absolute bottom-5 left-6 rounded-full border border-white/20 bg-black/30 px-3 py-1 text-xs font-semibold backdrop-blur">
+                  OFFICIAL EVENT BOOKING
+                </span>
+              </div>
 
-            {message && (
-              <p className="text-green-400 text-center mt-4">
-                {message}
-              </p>
-            )}
+              <div className="p-6 sm:p-9">
+                {events.length > 1 && !expiresAt && (
+                  <div className="mb-7">
+                    <label
+                      htmlFor="event-select"
+                      className="mb-2 block text-sm font-semibold text-gray-300"
+                    >
+                      Select your event
+                    </label>
 
-            {expiresAt && (
-              <div className="mt-6 bg-slate-800 border border-purple-500 rounded-xl p-5 text-center">
-                <p className="text-gray-300 mb-2">
-                  Your reservation expires in
-                </p>
+                    <select
+                      id="event-select"
+                      value={event.id}
+                      onChange={(e) => handleEventChange(e.target.value)}
+                      disabled={reserving}
+                      className="w-full rounded-xl border border-white/10 bg-[#1b1b32] p-4 text-white outline-none transition focus:border-purple-500"
+                    >
+                      {events.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.title} — ₹
+                          {(item.pricePaise / 100).toFixed(2)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
-                <p className="text-4xl font-bold text-purple-400 tabular-nums">
-                  {String(minutes).padStart(2, "0")}:
-                  {String(seconds).padStart(2, "0")}
-                </p>
-
-                {timeLeft === 0 ? (
-                  <p className="text-red-400 mt-3">
-                    Your reservation has expired. Please return to booking and reserve again.
+                <div className="mb-7">
+                  <p className="mb-2 text-xs font-bold uppercase tracking-widest text-purple-400">
+                    Selected event
                   </p>
-                ) : (
-                  <p className="text-gray-400 text-sm mt-3">
-                    Complete your payment before the timer expires.
+
+                  <h2 className="text-2xl font-bold sm:text-3xl">
+                    {event.title}
+                  </h2>
+
+                  {event.description && (
+                    <p className="mt-3 text-sm leading-7 text-gray-400">
+                      {event.description}
+                    </p>
+                  )}
+                </div>
+
+                <div className="mb-8 grid grid-cols-2 gap-3">
+                  <div className="rounded-2xl border border-white/5 bg-white/[0.04] p-4">
+                    <p className="text-xs text-gray-500">Price per ticket</p>
+                    <p className="mt-2 text-xl font-bold text-purple-300">
+                      ₹{(event.pricePaise / 100).toFixed(2)}
+                    </p>
+                  </div>
+
+                  <div className="rounded-2xl border border-white/5 bg-white/[0.04] p-4">
+                    <p className="text-xs text-gray-500">Available seats</p>
+                    <p className="mt-2 text-xl font-bold">
+                      {Math.max(0, availableSeats)}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mb-8 border-t border-white/10 pt-7">
+                  <p className="mb-4 text-sm font-semibold text-gray-300">
+                    How many tickets?
                   </p>
+
+                  <div className="flex items-center justify-between rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+                    <div>
+                      <p className="font-semibold">Event tickets</p>
+                      <p className="mt-1 text-xs text-gray-500">
+                        Maximum 10 tickets per reservation
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-4">
+                      <button
+                        onClick={() =>
+                          setQuantity((previous) =>
+                            Math.max(1, previous - 1)
+                          )
+                        }
+                        disabled={
+                          quantity <= 1 || reserving || !!expiresAt
+                        }
+                        className="h-10 w-10 rounded-xl border border-white/10 bg-white/5 text-xl transition hover:bg-purple-600 disabled:opacity-30"
+                      >
+                        −
+                      </button>
+
+                      <span className="min-w-5 text-center text-xl font-bold tabular-nums">
+                        {quantity}
+                      </span>
+
+                      <button
+                        onClick={() =>
+                          setQuantity((previous) =>
+                            Math.min(maxQuantity, previous + 1)
+                          )
+                        }
+                        disabled={
+                          quantity >= maxQuantity ||
+                          reserving ||
+                          !!expiresAt
+                        }
+                        className="h-10 w-10 rounded-xl bg-purple-600 text-xl transition hover:bg-purple-500 disabled:opacity-30"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Total */}
+                <div className="mb-6 rounded-2xl border border-purple-400/20 bg-purple-500/[0.08] p-5">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-sm text-gray-400">Total amount</p>
+                      <p className="mt-1 text-xs text-gray-500">
+                        {quantity} × ₹{(event.pricePaise / 100).toFixed(2)}
+                      </p>
+                    </div>
+
+                    <p className="text-3xl font-black text-purple-300">
+                      ₹{totalPrice.toFixed(2)}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Main action */}
+                {!expiresAt && (
+                  <button
+                    onClick={handleReservation}
+                    disabled={
+                      availableSeats < quantity ||
+                      availableSeats <= 0 ||
+                      reserving
+                    }
+                    className="w-full rounded-xl bg-gradient-to-r from-purple-600 to-indigo-600 py-4 font-bold shadow-lg shadow-purple-600/20 transition hover:-translate-y-0.5 hover:from-purple-500 hover:to-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    {reserving
+                      ? "Reserving your tickets..."
+                      : availableSeats <= 0
+                        ? "Sold Out"
+                        : "Reserve My Tickets →"}
+                  </button>
+                )}
+
+                {expiresAt && timeLeft > 0 && (
+                  <button
+                    onClick={handlePayment}
+                    disabled={paying}
+                    className="w-full rounded-xl bg-gradient-to-r from-emerald-600 to-green-500 py-4 font-bold shadow-lg shadow-green-600/20 transition hover:-translate-y-0.5 hover:from-emerald-500 hover:to-green-400 disabled:opacity-50"
+                  >
+                    {paying ? "Processing Payment..." : "Pay Securely Now →"}
+                  </button>
+                )}
+
+                {expiresAt && timeLeft <= 0 && (
+                  <button
+                    onClick={restartBooking}
+                    className="w-full rounded-xl bg-purple-600 py-4 font-bold transition hover:bg-purple-500"
+                  >
+                    Start a New Reservation
+                  </button>
+                )}
+
+                {/* Messages */}
+                {error && (
+                  <div className="mt-5 rounded-xl border border-red-500/20 bg-red-500/10 p-4 text-sm text-red-300">
+                    {error}
+                  </div>
+                )}
+
+                {message && (
+                  <div className="mt-5 rounded-xl border border-green-500/20 bg-green-500/10 p-4 text-sm text-green-300">
+                    {message}
+                  </div>
                 )}
               </div>
-            )}
+            </div>
 
-            {!expiresAt && (
-              <p className="text-gray-500 text-sm text-center mt-4">
-                Tickets are held for 5 minutes after reservation.
-              </p>
-            )}
+            {/* Reservation information */}
+            <aside className="space-y-5">
+              <div className="rounded-3xl border border-white/10 bg-[#111124] p-7">
+                <div className="mb-5 flex items-center justify-between">
+                  <h3 className="text-lg font-bold">Reservation timer</h3>
+                  <span className="rounded-full bg-purple-500/10 px-3 py-1 text-xs font-semibold text-purple-300">
+                    05 MIN HOLD
+                  </span>
+                </div>
+
+                <div className="rounded-2xl border border-purple-400/20 bg-purple-500/[0.08] px-5 py-8 text-center">
+                  <div className="mb-3 text-3xl">⏳</div>
+
+                  <p className="mb-2 text-xs font-semibold uppercase tracking-widest text-gray-400">
+                    Time remaining
+                  </p>
+
+                  <p className={`text-5xl font-black tabular-nums ${
+                    timeLeft <= 60 && expiresAt
+                      ? "text-red-400"
+                      : "text-purple-300"
+                  }`}>
+                    {String(minutes).padStart(2, "0")}:
+                    {String(seconds).padStart(2, "0")}
+                  </p>
+
+                  <p className="mt-4 text-xs leading-5 text-gray-500">
+                    {expiresAt
+                      ? timeLeft > 0
+                        ? "Complete payment before your reservation expires."
+                        : "Your reservation time has expired."
+                      : "Your 5-minute timer starts after reserving tickets."}
+                  </p>
+                </div>
+
+                <div className="mt-6 space-y-4">
+                  <div className="flex items-center gap-3">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-purple-500/10 text-purple-300">
+                      1
+                    </span>
+                    <span className="text-sm text-gray-300">
+                      Select your event and tickets
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-purple-500/10 text-purple-300">
+                      2
+                    </span>
+                    <span className="text-sm text-gray-300">
+                      Reserve your seats for 5 minutes
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-purple-500/10 text-purple-300">
+                      3
+                    </span>
+                    <span className="text-sm text-gray-300">
+                      Pay and receive your QR tickets
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-3xl border border-white/10 bg-gradient-to-br from-purple-900/40 to-indigo-900/20 p-7">
+                <div className="mb-3 text-3xl">🔒</div>
+                <h3 className="font-bold">Secure checkout</h3>
+                <p className="mt-2 text-sm leading-6 text-gray-400">
+                  Payments are processed securely through Razorpay. Your
+                  confirmed tickets include unique QR codes for event entry.
+                </p>
+              </div>
+            </aside>
+          </div>
+
+          <div className="mt-8 text-center">
+            <Link
+              href="/"
+              className="text-sm text-gray-500 transition hover:text-purple-300"
+            >
+              ← Back to homepage
+            </Link>
           </div>
         </div>
       </section>
